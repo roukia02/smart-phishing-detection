@@ -4,6 +4,8 @@ import math
 import ipaddress
 import logging
 import re
+import json
+from pathlib import Path
 from collections import Counter
 from urllib.parse import urlparse
 
@@ -16,53 +18,26 @@ logger = logging.getLogger(__name__)
 MODEL_PATH = os.path.join(os.path.dirname(__file__), "Final_XGBoost_Model.joblib")
 model_bundle = joblib.load(MODEL_PATH)
 
-# Keep this feature-extraction logic aligned with the training pipeline.
+# Suffix definitions are derived from the supplied training dataset.
+_SUFFIX_PATH = Path(__file__).with_name("dataset_suffixes.json")
+with _SUFFIX_PATH.open(encoding="utf-8") as _f:
+    _KNOWN_SUFFIXES = json.load(_f)
+_KNOWN_SUFFIX_SET = set(_KNOWN_SUFFIXES)
+
 def extract_url_features(url):
+    """Extract the 22 features using suffix definitions observed in the training CSV.
+
+    This version intentionally preserves an empty URL path as length zero,
+    matching the supplied dataset. It does not modify or retrain the model.
+    """
+    url = url.strip()
     if not url.startswith(("http://", "https://")):
         url = "http://" + url
 
     parsed = urlparse(url)
-    host = (parsed.hostname or "").lower()
-    path = parsed.path or "/"
+    host = (parsed.hostname or "").lower().rstrip(".")
+    path = parsed.path or ""
     query = parsed.query or ""
-
-    clean_host = host[4:] if host.startswith("www.") else host
-
-    multi_suffixes = {
-        "co.uk", "org.uk", "ac.uk", "gov.uk",
-        "com.au", "net.au", "org.au", "edu.au",
-        "co.jp", "ne.jp", "com.br", "com.cn",
-        "co.nz", "com.mx"
-    }
-
-    parts = clean_host.split(".")
-
-    if len(parts) >= 2:
-        last_two = ".".join(parts[-2:])
-        last_three = ".".join(parts[-3:]) if len(parts) >= 3 else ""
-
-        if last_two in multi_suffixes:
-            domain = ".".join(parts[-3:]) if len(parts) >= 3 else clean_host
-            tld = last_two
-        elif last_three in multi_suffixes:
-            domain = last_three
-            tld = ".".join(parts[-2:])
-        else:
-            domain = ".".join(parts[-2:])
-            tld = parts[-1]
-    else:
-        domain = clean_host
-        tld = ""
-
-    subdom_cnt = max(0, len(host.split(".")) - len(domain.split(".")))
-
-    letter_cnt = sum(c.isalpha() for c in url)
-    digit_cnt = sum(c.isdigit() for c in url)
-    special_cnt = sum(not c.isalnum() for c in url)
-
-    url_len = len(url)
-    dom_len = len(domain)
-    tld_len = len(tld)
 
     try:
         ipaddress.ip_address(host)
@@ -70,51 +45,57 @@ def extract_url_features(url):
     except ValueError:
         is_ip = 0
 
-    eq_cnt = url.count("=")
-    qm_cnt = url.count("?")
-    amp_cnt = url.count("&")
-    dot_cnt = url.count(".")
-    dash_cnt = url.count("-")
-    under_cnt = url.count("_")
+    if is_ip or not host:
+        domain = host
+        suffix = ""
+    else:
+        labels = host.split(".")
+        suffix = ""
+        # Longest matching known suffix wins (e.g. edu.au over au).
+        for start in range(len(labels)):
+            candidate = ".".join(labels[start:])
+            if candidate in _KNOWN_SUFFIX_SET:
+                suffix = candidate
+                break
+        if not suffix:
+            suffix = labels[-1]
+        suffix_labels = len(suffix.split(".")) if suffix else 0
+        domain = ".".join(labels[-(suffix_labels + 1):]) if len(labels) > suffix_labels else host
 
-    letter_ratio = letter_cnt / url_len if url_len else 0
-    digit_ratio = digit_cnt / url_len if url_len else 0
-    spec_ratio = special_cnt / url_len if url_len else 0
+    subdom_cnt = max(0, len(host.split(".")) - len(domain.split("."))) if host else 0
 
-    is_https = int(parsed.scheme == "https")
-    slash_cnt = url.count("/")
-    path_len = len(path)
-    query_len = len(query)
+    letter_cnt = sum(c.isalpha() for c in url)
+    digit_cnt = sum(c.isdigit() for c in url)
+    special_cnt = sum(not c.isalnum() for c in url)
+    url_len = len(url)
 
     counts = Counter(url)
-    entropy = -sum(
-        (count / url_len) * math.log2(count / url_len)
-        for count in counts.values()
-    ) if url_len else 0
+    entropy = -sum((count / url_len) * math.log2(count / url_len)
+                   for count in counts.values()) if url_len else 0
 
     return {
         "url_len": url_len,
-        "dom_len": dom_len,
+        "dom_len": len(domain),
         "is_ip": is_ip,
-        "tld_len": tld_len,
+        "tld_len": len(suffix),
         "subdom_cnt": subdom_cnt,
         "letter_cnt": letter_cnt,
         "digit_cnt": digit_cnt,
         "special_cnt": special_cnt,
-        "eq_cnt": eq_cnt,
-        "qm_cnt": qm_cnt,
-        "amp_cnt": amp_cnt,
-        "dot_cnt": dot_cnt,
-        "dash_cnt": dash_cnt,
-        "under_cnt": under_cnt,
-        "letter_ratio": letter_ratio,
-        "digit_ratio": digit_ratio,
-        "spec_ratio": spec_ratio,
-        "is_https": is_https,
-        "slash_cnt": slash_cnt,
+        "eq_cnt": url.count("="),
+        "qm_cnt": url.count("?"),
+        "amp_cnt": url.count("&"),
+        "dot_cnt": url.count("."),
+        "dash_cnt": url.count("-"),
+        "under_cnt": url.count("_"),
+        "letter_ratio": letter_cnt / url_len if url_len else 0,
+        "digit_ratio": digit_cnt / url_len if url_len else 0,
+        "spec_ratio": special_cnt / url_len if url_len else 0,
+        "is_https": int(parsed.scheme.lower() == "https"),
+        "slash_cnt": url.count("/"),
         "entropy": entropy,
-        "path_len": path_len,
-        "query_len": query_len
+        "path_len": len(path),
+        "query_len": len(query),
     }
 
 
